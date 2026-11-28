@@ -1,20 +1,25 @@
 #include "stm32f303xc.h" // Plik z adresami bazowymi rejestrów (np. GPIOE = 0x48001000)
 #include <stdint.h>
 #include <stdlib.h>
+#include <math.h>
+
+#define RAD_TO_DEG (180.0f / 3.14159265f)
+
+volatile uint32_t msTicks = 0;
+const uint8_t accelSensivity = 2;
 
 uint8_t position = 0;
 int16_t max = 0;
 
-volatile int16_t xAngle = 0;
-volatile float xRateDps = 0.0f;
+float xRateDps = 0.0f;
+float yRateDps = 0.0f;
+float zRateDps = 0.0f;
 
-volatile int16_t yAngle = 0;
-volatile float yRateDps = 0.0f;
+uint8_t Accel[6];
+float roll = 0.0f;
+float pitch = 0.0f;
+float yaw = 0.0f;
 
-volatile int16_t zAngle = 0;
-volatile float zRateDps = 0.0f;
-
-volatile uint32_t msTicks = 0;
 
 void SysTick_Handler(void)
 {
@@ -27,21 +32,21 @@ static void delay_ms(uint32_t ms)
     while ((msTicks - start) < ms) {}
 }
 
-static void ledControl(const int16_t angles[])
+static void ledControl(const int16_t rateDpss[])
 { 
     max = 0;
     position = 0;
     
     for (uint8_t i = 0; i < 3; i++)
     {
-        if(abs(angles[i]) > abs(max))
+        if(abs(rateDpss[i]) > abs(max))
         {
             position = i;
-            max = angles[i];
+            max = rateDpss[i];
         } 
     }
 
-    if (abs(max) < 1000)
+    if (abs(max) < 10)
     {
         return;
     }
@@ -136,6 +141,11 @@ int main(void)
 
     I2C1->CR1 |= (1 << 0); // PE set to 1
 
+    I2C1->CR2 = (0x19 << 1) | (2 << 16) | (1 << 25) | (1 << 13);
+    while(!(I2C1->ISR & (1 << 1)));
+    I2C1->TXDR = (0x20 << 0);
+    I2C1->TXDR = (0x77 << 0);
+
     while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
     *(volatile uint8_t *)&SPI1->DR = (0x20); // sending 0010 0000 to the SPI, adres takes AD[5:0] 00(00 0000), adresses go only up to 0x38 so the 2 first bites are always write/read and autoincrement
     while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
@@ -149,6 +159,8 @@ int main(void)
 
     while (1)
     { 
+        // SPI / Gyroscope Readings
+
         GPIOE->BSRR = (1 << 19); // Resteing CS pin to zero, SPI starts listening
 
         while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
@@ -158,57 +170,73 @@ int main(void)
         while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
         *(volatile uint8_t *)&SPI1->DR = (0x00); // Sending a dummy byte to flush out the x-axis data
         while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
-        uint8_t xLow = *(volatile uint8_t *)&SPI1->DR; // Getting the lower x-axis byte read
+        uint8_t xGLow = *(volatile uint8_t *)&SPI1->DR; // Getting the lower x-axis byte read
 
         while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
         *(volatile uint8_t *)&SPI1->DR = (0x00); // Sending a dummy byte to flush out the x-axis data
         while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
-        uint8_t xHigh = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
+        uint8_t xGHigh = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
 
 
         while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
         *(volatile uint8_t *)&SPI1->DR = (0x00); // Sending a dummy byte to flush out the y-axis data
         while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
-        uint8_t yLow = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
+        uint8_t yGLow = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
 
         while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
         *(volatile uint8_t *)&SPI1->DR = (0x00); // Sending a dummy byte to flush out the y-axis data
         while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
-        uint8_t yHigh = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
+        uint8_t yGHigh = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
 
 
         while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
         *(volatile uint8_t *)&SPI1->DR = (0x00); // Sending a dummy byte to flush out the z-axis data
         while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
-        uint8_t zLow = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
+        uint8_t zGLow = *(volatile uint8_t *)&SPI1->DR; // Getting the higher x-axis byte read
 
         while(!(SPI1->SR & (1 << 1))); // Check the TX_buffer, if not empty, wait
         *(volatile uint8_t *)&SPI1->DR = (0x00); // Sending a dummy byte to flush out the y-axis data
         while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
-        uint8_t zHigh = *(volatile uint8_t *)&SPI1->DR; // Getting the higher z-axis byte read
+        uint8_t zGHigh = *(volatile uint8_t *)&SPI1->DR; // Getting the higher z-axis byte read
 
         GPIOE->BSRR = (1 << 3); // Setting the CS to 1
 
-        xAngle = (int16_t)((xHigh << 8) | xLow);
-        xRateDps = (float)xAngle * 0.00875f;
+        int16_t xGyro = (int16_t)((xGHigh << 8) | xGLow);
+        xRateDps = (float)xGyro * 0.00875f;
 
-        yAngle = (int16_t)((yHigh << 8) | yLow);
-        yRateDps = (float)yAngle * 0.00875f;
+        int16_t yGyro = (int16_t)((yGHigh << 8) | yGLow);
+        yRateDps = (float)yGyro * 0.00875f;
 
-        zAngle = (int16_t)((zHigh << 8) | zLow);
-        zRateDps = (float)zAngle * 0.00875f;
+        int16_t zGyro = (int16_t)((zGHigh << 8) | zGLow);
+        zRateDps = (float)zGyro * 0.00875f;
 
-        const int16_t angles[3] = {xAngle, yAngle, zAngle};
+        const int16_t rateDpss[3] = {xRateDps, yRateDps, zRateDps};
 
-        // I2C
+        // I2C / Accelerometer Readings
+
+        I2C1->CR2 = (0x19 << 1) | (1 << 16) | (1 << 13);
+        while(!(I2C1->ISR & (1 << 1)));
+        I2C1->TXDR = (0xA8);
+        while(!(I2C1->ISR & (1 << 6)));
+        I2C1->CR2 = (0x19 << 1) | (6 << 16) | (1 << 25) | (1 << 10) | (1 << 13);
+        for(uint8_t i = 0; i < 6; i++)
+        {
+            while(!(I2C1->ISR & (1 << 2)));
+            Accel[i] = *(volatile uint8_t *)&I2C1->RXDR;
+        }
+        while(!(I2C1->ISR & (1 << 5)));
+        I2C1->ICR = (1 << 5);
         
-        I2C1->CR2 = (0x19 << 1) | (2 << 16) | (1 << 25) | (1 << 13);
-        while(!(I2C1->ISR & (1 << 1)));
-        I2C1->TXDR = (0x20 << 0) | (0x77 << 0);
-        I2C1->CR2 = (0x19 << 1) | (6 << 16) | (1 << 13);
-        while(!(I2C1->ISR & (1 << 1)));
-        I2C1->TXDR = (0x28);
+        int16_t xG = (int16_t)(Accel[1] << 8 | Accel[0]);
+        int16_t yG = (int16_t)(Accel[3] << 8 | Accel[2]);
+        int16_t zG = (int16_t)(Accel[5] << 8 | Accel[4]);
 
-        ledControl(angles);
+        roll  = atan2f(xG, zG) * RAD_TO_DEG;
+        pitch = atan2f(yG, sqrtf(xG * xG + zG * zG)) * RAD_TO_DEG;
+        yaw = 0; // coming soon with magnometer
+
+        const int8_t angles[3] = {roll, pitch, yaw};
+
+        ledControl(rateDpss);
     }
 }
