@@ -1,4 +1,4 @@
-#include "stm32f303xc.h" // Plik z adresami bazowymi rejestrÃ³w (np. GPIOE = 0x48001000)
+#include "stm32f303xc.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <math.h>
@@ -9,7 +9,7 @@ volatile uint32_t msTicks = 0;
 const uint8_t accelSensivity = 2;
 
 uint8_t position = 0;
-int16_t max = 0;
+float max = 0;
 
 float xRateDps = 0.0f;
 float yRateDps = 0.0f;
@@ -34,21 +34,21 @@ static void delay_ms(uint32_t ms)
     while ((msTicks - start) < ms) {}
 }
 
-static void ledControl(const int16_t rateDpss[])
+static void ledControl(const float rateDpss[])
 { 
     max = 0;
     position = 0;
     
     for (uint8_t i = 0; i < 3; i++)
     {
-        if(abs(rateDpss[i]) > abs(max))
+        if(fabs(rateDpss[i]) > fabs(max))
         {
             position = i;
             max = rateDpss[i];
         } 
     }
 
-    if (abs(max) < 10)
+    if (fabs(max) < 20)
     {
         return;
     }
@@ -154,22 +154,27 @@ int main(void)
 
     I2C1->CR1 |= (1 << 0); // PE set to 1
 
-    // I2C1 Magnetometer Setup
+    volatile uint8_t who_am_i = 0;
 
-    I2C1->CR2 = (0x19 << 1) | (2 << 16) | (1 << 25) | (1 << 13);
-    while(!(I2C1->ISR & (1 << 1)));
-    I2C1->TXDR = (0x20 << 0);
-    I2C1->TXDR = (0x77 << 0);
+    // LSM303AGR: CFG_REG_A_M (0x60) = 0x8C (Temp comp ON, 100 Hz, Continuous mode)
+    while (I2C1->ISR & (1 << 15));
+    I2C1->CR2 = (0x1E << 1) | (2 << 16) | (1 << 25) | (1 << 13);
+    while (!(I2C1->ISR & (1 << 1)));
+    I2C1->TXDR = 0x60;
+    while (!(I2C1->ISR & (1 << 1)));
+    I2C1->TXDR = 0x8C;
+    while (!(I2C1->ISR & (1 << 5)));
+    I2C1->ICR = (1 << 5);
 
-    I2C1->CR2 = (0x1E << 1) | (4 << 16) | (1 << 25) | (1 << 13);
-    while(!(I2C1->ISR & (1 << 1)));
-    I2C1->TXDR = (0x00);
-    while(!(I2C1->ISR & (1 << 1)));
-    I2C1->TXDR = (0x1C);
-    while(!(I2C1->ISR & (1 << 1)));
-    I2C1->TXDR = (0x80);
-    while(!(I2C1->ISR & (1 << 1)));
-    I2C1->TXDR = (0x00);
+    // LSM303AGR: CFG_REG_C_M (0x62) = 0x10 (Block Data Update ON - prevents byte tearing)
+    while (I2C1->ISR & (1 << 15));
+    I2C1->CR2 = (0x1E << 1) | (2 << 16) | (1 << 25) | (1 << 13);
+    while (!(I2C1->ISR & (1 << 1)));
+    I2C1->TXDR = 0x62;
+    while (!(I2C1->ISR & (1 << 1)));
+    I2C1->TXDR = 0x10;
+    while (!(I2C1->ISR & (1 << 5)));
+    I2C1->ICR = (1 << 5);
 
     while (1)
     { 
@@ -213,8 +218,8 @@ int main(void)
         while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
         uint8_t zGHigh = *(volatile uint8_t *)&SPI1->DR; // Getting the higher z-axis byte read
 
-        while (!(SPI1->SR & (1U << 1)));
-        while (SPI1->SR & (1 << 7));
+        while(!(SPI1->SR & (1U << 1)));
+        while(SPI1->SR & (1 << 7));
         GPIOE->BSRR = (1 << 3); // Setting the CS to 1
 
         float xGyro = (int16_t)((xGHigh << 8) | xGLow);
@@ -230,6 +235,7 @@ int main(void)
 
         // I2C / Accelerometer Readings
 
+        while(I2C1->ISR & (1 << 15));
         I2C1->CR2 = (0x19 << 1) | (1 << 16) | (1 << 13);
         while(!(I2C1->ISR & (1 << 1)));
         I2C1->TXDR = (0xA8);
@@ -247,26 +253,31 @@ int main(void)
         float yG = (int16_t)(accel[3] << 8 | accel[2]);
         float zG = (int16_t)(accel[5] << 8 | accel[4]);
 
-        float roll_rad  = atan2f(xG, zG);
-        float pitch_rad = atan2f(yG, sqrtf(xG * xG + zG * zG));
+        float roll_rad  = atan2f(yG, zG);
+        float pitch_rad = atan2f(-xG, sqrtf(yG * yG + zG * zG));
 
         // I2C / Magnetometer Readings
 
+        // Read 6 bytes starting at OUTX_L_REG_M (0x68) with auto-increment (| 0x80 = 0xE8)
+        while (I2C1->ISR & (1 << 15));
         I2C1->CR2 = (0x1E << 1) | (1 << 16) | (1 << 13);
-        while(!(I2C1->ISR & (1 << 1)));
-        I2C1->TXDR = (0x03);
-        while(!(I2C1->ISR & (1 << 6)));
+        while (!(I2C1->ISR & (1 << 1)));
+        I2C1->TXDR = (0x68 | 0x80);
+        while (!(I2C1->ISR & (1 << 6)));
+
         I2C1->CR2 = (0x1E << 1) | (6 << 16) | (1 << 25) | (1 << 10) | (1 << 13);
-        for(uint8_t i = 0; i < 6; i++){
-            while(!(I2C1->ISR & (1 << 2)));
+        for (uint8_t i = 0; i < 6; i++)
+        {
+            while (!(I2C1->ISR & (1 << 2)));
             magnetm[i] = *(volatile uint8_t *)&I2C1->RXDR;
         }
-        while(!(I2C1->ISR & (1 << 5)));
+        while (!(I2C1->ISR & (1 << 5)));
         I2C1->ICR = (1 << 5);
 
-        int16_t xM = (int16_t)(magnetm[0] << 8 | magnetm[1]);
-        int16_t yM = (int16_t)(magnetm[4] << 8 | magnetm[5]);
-        int16_t zM = (int16_t)(magnetm[2] << 8 | magnetm[3]);
+        // LSM303AGR is little-endian and X, Y, Z order
+        int16_t xM = (int16_t)((magnetm[1] << 8) | magnetm[0]);
+        int16_t yM = (int16_t)((magnetm[3] << 8) | magnetm[2]);
+        int16_t zM = (int16_t)((magnetm[5] << 8) | magnetm[4]);
 
         // Compensation
 
