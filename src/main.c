@@ -11,6 +11,7 @@ const uint8_t accelSensivity = 2;
 uint8_t position = 0;
 float max = 0;
 
+const float maxRateDps = 286.7f;
 float xRateDps = 0.0f;
 float yRateDps = 0.0f;
 float zRateDps = 0.0f;
@@ -35,61 +36,37 @@ static void delay_ms(uint32_t ms)
 }
 
 static void ledControl(const float rateDpss[])
-{ 
-    max = 0;
-    position = 0;
+{
+    float absX = fabsf(rateDpss[0]);
+    float absY = fabsf(rateDpss[1]);
+
+    float normX = (absX < 15.0f) ? 0.0f : (absX / maxRateDps);
+    float normY = (absY < 15.0f) ? 0.0f : (absY / maxRateDps);
+
+    if (normX > 1.0f) normX = 1.0f;
+    if (normY > 1.0f) normY = 1.0f;
+
+    uint16_t brightnessX = (uint16_t)(normX * 999.0f);
+    uint16_t brightnessY = (uint16_t)(normY * 999.0f);
+
+    if (rateDpss[0] < 0.0f) {
+        TIM1->CCR4 = brightnessX;
+        TIM1->CCR2 = 0;
+    } else {
+        TIM1->CCR2 = brightnessX;
+        TIM1->CCR4 = 0;
+    }
+
+    // Axis 1 -> North (PE9 / CH1) vs South (PE13 / CH3)
+    if (rateDpss[1] < 0.0f) {
+        TIM1->CCR1 = brightnessY;
+        TIM1->CCR3 = 0;
+    } else {
+        TIM1->CCR3 = brightnessY;
+        TIM1->CCR1 = 0;
+    }
     
-    for (uint8_t i = 0; i < 3; i++)
-    {
-        if(fabs(rateDpss[i]) > fabs(max))
-        {
-            position = i;
-            max = rateDpss[i];
-        } 
-    }
-
-    if (fabs(max) < 20)
-    {
-        return;
-    }
-
-    switch (position)
-    {
-    case 0:
-        if(max < 0)
-        {
-            GPIOE->BSRR = (1 << 9);
-        }
-        else
-        {
-            GPIOE->BSRR = (1 << 13);
-        }
-        break;
-    case 1:
-        if(max < 0)
-        {
-            GPIOE->BSRR = (1 << 15);
-        }
-        else
-        {
-            GPIOE->BSRR = (1 << 11);
-        }
-        break;
-    case 2:
-        if(max < 0)
-        {
-            GPIOE->BSRR = (1 << 10) | (1 << 14);
-        }
-        else
-        {
-            GPIOE->BSRR = (1 << 8) | (1 << 12);
-        }
-        break;
-    default:
-        break;
-    }
-    delay_ms(100);
-    GPIOE->BSRR = (0xFF << (8 + 16));
+    delay_ms(20);
 }
 
 int main(void)
@@ -104,22 +81,48 @@ int main(void)
     RCC->AHBENR |= (1 << 21); // GPIOE Enable
     RCC->APB2ENR |= (1 << 12); // SPI1 Enable    
     RCC->APB1ENR |= (1 << 21); // I2C1 Enable
+    RCC->APB2ENR |= (1 << 11); // TIM1 Enable
 
-    // SPI1 setup (enabling SPI1_CS, SPI1_SCK, SPI1_MISO, SPI1_MOSI)
+    (void)RCC->AHBENR;
+    (void)RCC->APB1ENR;
+    (void)RCC->APB2ENR;
+
+    // TIM1 setup
+
+    TIM1->CCMR1 = (6 << 4) | (1 << 3) | (6 << 12) | (1 << 11); // CH1, CH2
+    TIM1->CCMR2 = (6 << 4) | (1 << 3) | (6 << 12) | (1 << 11); // CH3, CH4
+
+    TIM1->PSC  = 7;                          // 8 MHz / 8 = 1 MHz
+    TIM1->ARR  = 999;                        // 1000 us -> 1 kHz
+    TIM1->CCR1 = 0;
+    TIM1->CCR2 = 0;
+    TIM1->CCR3 = 0;
+    TIM1->CCR4 = 0;
+
+    TIM1->CR1 &= ~(0x00FF);
+    TIM1->CR1 |= (1 << 2) | (1 << 7);        // ARPE = 1, URS = 1   
+    TIM1->CCER |= (1 << 0) | (1 << 4) | (1 << 8 ) | (1 << 12); // CC1E, CC2E, CC3E, CC4E
+    TIM1->BDTR |= (1 << 15);                // MOE = 1 (odblokowanie wyjść TIM1)
+    TIM1->EGR  |= (1 << 0);                 // UG = 1 (załadowanie rejestrów cienia)
+    TIM1->CR1  |= (1 << 0);                 // CEN = 1 (start licznika)
     
-    // 2. Configure PE3 (CS) and LEDs PE9, PE13 as Outputs 
+    // 2. Configure PE3 (CS), PE13 as Outputs and PE9 (LEDS) as AF 
     // PE3 = bits 6:7, PE9 = bits 18:19, PE13 = bits 26:27
-    GPIOE->MODER &= ~((3 << 6) | (0xFFFF << 16)); 
-    GPIOE->MODER |=  ((1 << 6) | (0x5555 << 16)); 
-    
-    // Set CS (PE3) HIGH initially, turn LEDs (PE9, PE13) OFF via BSRR upper half (+16)
-    GPIOE->BSRR = (1 << 3) | (0xFF << (8 + 16));
+    GPIOA->MODER &= ~(0x3FU << 10); // Clear PA5, PA6, PA7
+    GPIOA->MODER |=  (0x2AU << 10); // Set PA5, PA6, PA7 to Alternate Function (10)
 
-    GPIOA->MODER &= ~(0x3F << 10); // Pin PA5, PA5, PA6 3 * 2-bit masc clear => 00 0000
-    GPIOA->MODER |= (0x2A << 10); // Pin PA5, PA6, PA7 3 * 2-bit set altf => 10 1010
+    GPIOE->BSRR = (1 << 3); // Setting the CS to 1
+
+    GPIOE->MODER &= ~((3U << 6) | (3U << 18) | (3U << 22) | (3U << 26) | (3U << 28));
+    GPIOE->MODER |=  ((1U << 6) | (2U << 18) | (2U << 22) | (2U << 26) | (2U << 28));
 
     GPIOA->AFR[0] &= ~(0xFFF << 20); // Pin PA5, PA6, PA7 3 * 4-bit masc clear => 0000 0000 0000 
     GPIOA->AFR[0] |= (0x555 << 20); // Pin PA5(SPI1_SCK), PA6(SPI1_MISO), PA7(SPI1_MOSI) 3 * 4-bit set to altf5 => 0101 0101 0101
+
+    GPIOE->AFR[1] &= ~(0x00FF0F0FU << 4);
+    GPIOE->AFR[1] |= (0x00220202U << 4); // Pin PE9, PE11, PE13, PE14 set to AF2 (TIMx_CH)
+
+    // SPI1 setup (enabling SPI1_CS, SPI1_SCK, SPI1_MISO, SPI1_MOSI)
 
     SPI1->CR1 = (0x0317); // Configure CR1 with SPE = 0 (0x0357 without bit 6), SPI1_CRTL_REG1 config: 0000 0011 0101 0111 => BIDIMODE(0), BIDIOE(0), CRCEN(0), CRCNEXT(0), CRCL(0), RXONLY(0), SSM(1), SSI(1), LSBFIRST(0), SPE(1), BR[2:0](010), MSTR(1), CPOL(1), CPHA(1)
     SPI1->CR2 = (0x1700); // Configure FRXTH (Bit 12) + 8-bit Data Size (Bits 11:8 = 0111)
@@ -136,6 +139,8 @@ int main(void)
     while(!(SPI1->SR & (1 << 0))); // Check the RX_buffer, if not empty, wait
     uint8_t trash2 = *(volatile uint8_t *)&SPI1->DR; // Emptying the DR buffor to get rid of trash bites
 
+    while (!(SPI1->SR & (1U << 1))); // Wait TXE = 1
+    while (SPI1->SR & (1U << 7));    // Wait BSY = 0
     GPIOE->BSRR = (1 << 3); // Setting the CS to 1
 
     // I2C1 Accelerometer Setup
@@ -143,8 +148,8 @@ int main(void)
     GPIOB->MODER &= ~(0xF << 12);
     GPIOB->MODER |= (0xA << 12); // I2C1 SDA and SCL pins set to alternative functions
 
-    GPIOB->AFR[0] &= ~(0xFF << 24);
-    GPIOB->AFR[0] |= (0x44 << 24); // I2C1 SDA and SCL pins altf setup
+    GPIOB->AFR[0] &= ~(0xFFU << 24);
+    GPIOB->AFR[0] |= (0x44U << 24); // I2C1 SDA and SCL pins altf setup
 
     GPIOB->OTYPER |= (3 << 6);
     GPIOB->PUPDR &= ~((3 << 12) | (3 << 14)); // Clear bits for PB6 and PB7
@@ -175,6 +180,26 @@ int main(void)
     I2C1->TXDR = 0x10;
     while (!(I2C1->ISR & (1 << 5)));
     I2C1->ICR = (1 << 5);
+
+    // LSM303AGR: CTRL_REG1_A (0x20) = 0x57 (100 Hz, Normal mode, X/Y/Z enabled)
+    while (I2C1->ISR & (1U << 15));
+    I2C1->CR2 = (0x19U << 1) | (2U << 16) | (1U << 25) | (1U << 13);
+    while (!(I2C1->ISR & (1U << 1)));
+    I2C1->TXDR = 0x20;
+    while (!(I2C1->ISR & (1U << 1)));
+    I2C1->TXDR = 0x57;
+    while (!(I2C1->ISR & (1U << 5)));
+    I2C1->ICR = (1U << 5);
+
+    // LSM303AGR: CTRL_REG4_A (0x23) = 0x80 (BDU enabled, ±2g)
+    while (I2C1->ISR & (1U << 15));
+    I2C1->CR2 = (0x19U << 1) | (2U << 16) | (1U << 25) | (1U << 13);
+    while (!(I2C1->ISR & (1U << 1)));
+    I2C1->TXDR = 0x23;
+    while (!(I2C1->ISR & (1U << 1)));
+    I2C1->TXDR = 0x80;
+    while (!(I2C1->ISR & (1U << 5)));
+    I2C1->ICR = (1U << 5);
 
     while (1)
     { 
@@ -290,7 +315,7 @@ int main(void)
         pitch_deg = pitch_rad * RAD_TO_DEG;
         yaw_deg = yaw_rad * RAD_TO_DEG;
 
-        const float angles[3] = {roll_deg, pitch_deg, yaw_deg};
+        const float angles[2] = {roll_deg, pitch_deg};
 
         ledControl(rateDpss);
     }
